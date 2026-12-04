@@ -13,6 +13,7 @@ import { getSdkContext } from "../lib/sdk.js";
 import { getLocalSigner } from "../lib/signer.js";
 import { signAndSend } from "../lib/tx.js";
 import chalk from "chalk";
+import { readFile } from "node:fs/promises";
 import { confirm, input, select } from "@inquirer/prompts";
 import { shortAddress } from "../utils/format.js";
 
@@ -58,6 +59,29 @@ type DammV2CreateTransactionOptions = {
 type VaultClaimablesOptions = { wallet?: string };
 type GetLaunchBulkOptions = { mints?: string };
 type GetLaunchOptions = { mint?: string };
+type LaunchPlanOptions = {
+  protocol?: string;
+  name?: string;
+  symbol?: string;
+  description?: string;
+  image?: string;
+  imageUrl?: string;
+  metadataUri?: string;
+  twitter?: string;
+  website?: string;
+  telegram?: string;
+  feeClaimers?: string;
+  quoteMint?: string;
+  initialBuyAmount?: string;
+  mode?: string;
+  partner?: string;
+  partnerRefCode?: string;
+  manager?: string;
+  tipWallet?: string;
+  tipLamports?: number;
+  tokenMint?: string;
+};
+type LaunchPlanFeeClaimerInput = { wallet?: string; platform?: string; username?: string; bps: number };
 type DammV2LaunchesOptions = { limit?: number; quoteMint?: string; cursor?: string };
 
 async function sendBundleWithTip(
@@ -100,6 +124,22 @@ function parseFeeClaimers(raw?: string): FeeClaimerInput[] {
     throw new Error("--fee-claimers must be a JSON array.");
   }
   return parsed;
+}
+
+function parseLaunchPlanFeeClaimers(raw: string): Array<{ wallet: PublicKey; bps: number } | { platform: string; username: string; bps: number }> {
+  const parsed = JSON.parse(raw) as LaunchPlanFeeClaimerInput[];
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    throw new Error("--fee-claimers must be a non-empty JSON array.");
+  }
+  return parsed.map((claimer) => {
+    if (claimer.wallet) {
+      return { wallet: new PublicKey(claimer.wallet), bps: claimer.bps };
+    }
+    if (!claimer.platform || !claimer.username) {
+      throw new Error("Each fee claimer needs a wallet, or a platform and a username.");
+    }
+    return { platform: claimer.platform, username: claimer.username, bps: claimer.bps };
+  });
 }
 
 function formatClaimerLabel(claimer: FeeClaimerInput): string {
@@ -510,6 +550,113 @@ export function registerLaunchCommands(program: Command): void {
         });
         const signature = await signAndSend(connection, commitment, transaction, keypair);
         await printData(command, { signature, claimable });
+      }),
+    );
+
+  launch
+    .command("options")
+    .description("Get the launch protocols, quote tokens, modes and fee claimer platforms accepted by 'launch plan'")
+    .action(
+      wrapAction(async (command) => {
+        const { sdk } = await getSdkContext();
+        const result = await (sdk as any).tokenLaunch.getLaunchOptions();
+        await printData(command, result);
+      }),
+    );
+
+  launch
+    .command("plan")
+    .description(
+      "Build a single-call Meteora or Raydium launch for the local wallet and print its version 1 transactions (does not sign or submit)",
+    )
+    .option("--protocol <meteora|raydium>", "Launch protocol")
+    .option("--name <name>", "Token name")
+    .option("--symbol <symbol>", "Token symbol")
+    .option("--description <description>", "Token description (required unless --metadata-uri is given)")
+    .option("--image <path>", "Image file path")
+    .option("--image-url <url>", "https image URL")
+    .option("--metadata-uri <url>", "Ready https metadata URI, used on chain as given")
+    .option("--twitter <url>", "Twitter URL")
+    .option("--website <url>", "Website URL")
+    .option("--telegram <url>", "Telegram URL")
+    .option(
+      "--fee-claimers <json>",
+      'JSON array of fee claimers, bps summing to 10000, e.g. \'[{"wallet":"<pubkey>","bps":5000},{"platform":"twitter","username":"bagsapp","bps":5000}]\'',
+    )
+    .option("--quote-mint <address>", "Quote mint (defaults to SOL; non-SOL is Meteora only)")
+    .option("--initial-buy-amount <raw>", "Initial buy in raw units of the quote mint")
+    .option("--mode <id>", "Launch mode id from 'launch options' (Meteora only)")
+    .option("--partner <address>", "Partner wallet with an existing partner config")
+    .option("--partner-ref-code <code>", "Partner ref code, or @username")
+    .option("--manager <address>", "Wallet allowed to change fee claimers later")
+    .option("--tip-wallet <address>", "Tip recipient wallet")
+    .option("--tip-lamports <n>", "Tip amount in lamports", Number)
+    .option("--token-mint <address>", "Resume an earlier launch that failed after claiming this mint")
+    .action(
+      wrapAction(async (command, options: LaunchPlanOptions) => {
+        const { sdk } = await getSdkContext();
+        const { keypair } = await getLocalSigner();
+
+        const protocol = await flagOrPrompt(options.protocol, "Launch protocol (meteora/raydium):");
+        if (protocol !== "meteora" && protocol !== "raydium") {
+          throw new Error("Protocol must be 'meteora' or 'raydium'.");
+        }
+        if (options.partner && options.partnerRefCode) {
+          throw new Error("Only one of --partner, --partner-ref-code can be provided.");
+        }
+        if ((options.tipWallet === undefined) !== (options.tipLamports === undefined)) {
+          throw new Error("--tip-wallet and --tip-lamports must be given together.");
+        }
+
+        const name = await flagOrPrompt(options.name, "Token name:");
+        const symbol = await flagOrPrompt(options.symbol, "Token symbol:");
+
+        const imageChoice = await promptOneOf(
+          { image: options.image, imageUrl: options.imageUrl, metadataUri: options.metadataUri },
+          { image: "Image file path", imageUrl: "Image URL", metadataUri: "Metadata URI" },
+          { image: "Image file path:", imageUrl: "Image URL:", metadataUri: "Metadata URI:" },
+        );
+        const description =
+          imageChoice.key === "metadataUri"
+            ? options.description
+            : await flagOrPrompt(options.description, "Token description:");
+
+        const feeClaimers = parseLaunchPlanFeeClaimers(
+          await flagOrPrompt(options.feeClaimers, "Fee claimers (JSON array, bps summing to 10000):"),
+        );
+
+        const result = await (sdk as any).tokenLaunch.launch({
+          launchProtocol: protocol,
+          wallet: keypair.publicKey,
+          token: {
+            name,
+            symbol,
+            description,
+            twitter: options.twitter,
+            website: options.website,
+            telegram: options.telegram,
+            imageUrl: imageChoice.key === "imageUrl" ? imageChoice.value : undefined,
+            metadataUri: imageChoice.key === "metadataUri" ? imageChoice.value : undefined,
+          },
+          image: imageChoice.key === "image" ? await readFile(imageChoice.value) : undefined,
+          feeClaimers,
+          quoteMint: options.quoteMint ? new PublicKey(options.quoteMint) : undefined,
+          initialBuyAmount: options.initialBuyAmount,
+          mode: options.mode,
+          partner: options.partner
+            ? { wallet: new PublicKey(options.partner) }
+            : options.partnerRefCode
+              ? { refCode: options.partnerRefCode }
+              : undefined,
+          manager: options.manager ? new PublicKey(options.manager) : undefined,
+          tip:
+            options.tipWallet !== undefined && options.tipLamports !== undefined
+              ? { wallet: new PublicKey(options.tipWallet), lamports: options.tipLamports }
+              : undefined,
+          tokenMint: options.tokenMint ? new PublicKey(options.tokenMint) : undefined,
+        });
+
+        await printData(command, result);
       }),
     );
 }
