@@ -6,9 +6,11 @@ import { flagOrPrompt } from "../lib/prompt.js";
 import { getSdkContext } from "../lib/sdk.js";
 
 type PoolListOptions = {
-  limit?: number;
-  offset?: number;
+  protocol?: string;
+  onlyMigrated?: boolean;
 };
+
+const LAUNCH_PROTOCOLS = ["meteora", "raydium", "all"] as const;
 
 type MintOptions = {
   mint?: string;
@@ -23,15 +25,19 @@ export function registerPoolCommands(program: Command): void {
 
   pool
     .command("list")
-    .description("List Bags pools")
-    .option("--limit <n>", "Limit", Number)
-    .option("--offset <n>", "Offset", Number)
+    .description("List Bags pools (Meteora only unless --protocol is given)")
+    .option("--protocol <protocol>", "Launchpad to list: meteora, raydium or all (default: meteora)")
+    .option("--only-migrated", "Only pools that have graduated (DAMM v2 for Meteora, CPMM for Raydium)")
     .action(
       wrapAction(async (command, options: PoolListOptions) => {
+        const launchProtocol = options.protocol?.trim().toLowerCase();
+        if (launchProtocol !== undefined && !(LAUNCH_PROTOCOLS as readonly string[]).includes(launchProtocol)) {
+          throw new Error(`--protocol must be one of: ${LAUNCH_PROTOCOLS.join(", ")}.`);
+        }
         const { sdk } = await getSdkContext();
         const result = await (sdk as any).state.getBagsPools({
-          limit: options.limit ?? 50,
-          offset: options.offset ?? 0,
+          launchProtocol,
+          onlyMigrated: options.onlyMigrated ?? false,
         });
         await printData(command, result);
       }),
