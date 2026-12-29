@@ -1,14 +1,20 @@
+import { readFile } from "node:fs/promises";
+import { basename, extname } from "node:path";
 import {
-  BAGS_FEE_SHARE_V2_MAX_CLAIMERS_NON_LUT,
-  createTipTransaction,
-  sendBundleAndConfirm,
-  waitForSlotsToPass,
+  ApiError,
+  deriveBagsFeeShareV2PartnerConfigPda,
+  WRAPPED_SOL_MINT,
+  type LaunchClaimerPlatform,
+  type LaunchFeeClaimerParam,
+  type LaunchParams,
+  type LaunchPayoutPlatform,
+  type LaunchProtocol,
 } from "@bagsfm/bags-sdk";
-import { LAMPORTS_PER_SOL, PublicKey, VersionedTransaction } from "@solana/web3.js";
+import { PublicKey } from "@solana/web3.js";
 import { Command } from "commander";
 import { wrapAction } from "../lib/command.js";
 import { printData } from "../lib/output.js";
-import { flagOrPrompt, flagOrPromptNumber, optionalFlagOrPrompt, promptConfirm, promptOneOf } from "../lib/prompt.js";
+import { flagOrPrompt, optionalFlagOrPrompt, promptConfirm, promptOneOf } from "../lib/prompt.js";
 import { getSdkContext } from "../lib/sdk.js";
 import { getLocalSigner } from "../lib/signer.js";
 import { signAndSend } from "../lib/tx.js";
@@ -16,13 +22,12 @@ import chalk from "chalk";
 import { confirm, input, select } from "@inquirer/prompts";
 import { shortAddress } from "../utils/format.js";
 
-const SOCIAL_PROVIDERS = ["twitter", "github", "kick", "tiktok"] as const;
-type SocialProvider = (typeof SOCIAL_PROVIDERS)[number];
-const MAX_CLAIMERS = 100;
+type Platform = LaunchClaimerPlatform | LaunchPayoutPlatform;
 const TOTAL_BPS = 10000;
 
 type FeeClaimerInput = {
-  provider?: SocialProvider;
+  provider?: Platform;
+  platform?: Platform;
   username?: string;
   wallet?: string;
   bps: number;
@@ -37,8 +42,17 @@ type LaunchCreateOptions = {
   twitter?: string;
   website?: string;
   telegram?: string;
-  initialBuy?: number;
-  feeClaimers?: string;
+  protocol?: LaunchProtocol;
+  mode?: string;
+  quoteMint?: string;
+  metadataUri?: string;
+  initialBuy?: string | number;
+  feeClaimers?: string | FeeClaimerInput[];
+  partnerRefCode?: string;
+  manager?: string;
+  tokenMint?: string;
+  tipWallet?: string;
+  tipLamports?: string | number;
   partner?: string;
   partnerConfig?: string;
   skipConfirm?: boolean;
@@ -47,59 +61,53 @@ type LaunchCreateOptions = {
 type FeedOptions = { limit?: number };
 type MintOptions = { mint?: string };
 type ClaimVaultOptions = { kind?: string; wallet?: string; quoteMint?: string; skipConfirm?: boolean };
-type DammV2CreateTransactionOptions = {
-  tokenMint?: string;
-  quoteMint?: string;
-  metadataUrl?: string;
-  feeClaimerWallet?: string;
-  initialBuyQuoteAmount?: number;
-  partner?: string;
-};
 type VaultClaimablesOptions = { wallet?: string };
 type GetLaunchBulkOptions = { mints?: string };
 type GetLaunchOptions = { mint?: string };
 type DammV2LaunchesOptions = { limit?: number; quoteMint?: string; cursor?: string };
 
-async function sendBundleWithTip(
-  sdk: any,
-  connection: any,
-  keypair: any,
-  unsignedTransactions: VersionedTransaction[],
-): Promise<string> {
-  const bundleBlockhash = unsignedTransactions[0]?.message.recentBlockhash;
-  if (!bundleBlockhash) {
-    throw new Error("Missing blockhash in bundle transaction.");
-  }
-
-  let tipLamports = Math.floor(0.015 * LAMPORTS_PER_SOL);
-  try {
-    const fees = await sdk.solana.getJitoRecentFees();
-    if (fees?.landed_tips_95th_percentile) {
-      tipLamports = Math.floor(Number(fees.landed_tips_95th_percentile) * LAMPORTS_PER_SOL);
+function parseFeeClaimers(raw: string | FeeClaimerInput[], launcher: PublicKey): LaunchFeeClaimerParam[] {
+  const entries: FeeClaimerInput[] = typeof raw === "string" ? JSON.parse(raw) : raw;
+  if (!Array.isArray(entries)) throw new Error("--fee-claimers must be a JSON array.");
+  let remaining = TOTAL_BPS;
+  const claimers = entries.map((entry): LaunchFeeClaimerParam => {
+    if (!Number.isInteger(entry?.bps) || entry.bps <= 0 || entry.bps > remaining) {
+      throw new Error("Fee shares must be positive integers totaling at most 10000 bps.");
     }
-  } catch {
-    // fallback tip
+    remaining -= entry.bps;
+    const { wallet, username, bps, provider, platform = provider } = entry;
+    if (wallet && !platform && !username) return { wallet: new PublicKey(wallet), bps };
+    if (!wallet && username && platform && (!provider || provider === platform)) {
+      return { platform, username, bps };
+    }
+    throw new Error("Each fee claimer needs a wallet or a platform and username.");
+  });
+  if (remaining) {
+    const creator = claimers.find((c) => "wallet" in c && c.wallet.equals(launcher));
+    if (creator) creator.bps += remaining;
+    else claimers.unshift({ wallet: launcher, bps: remaining });
   }
-
-  const tipTx = await createTipTransaction(connection, sdk.state.getCommitment(), keypair.publicKey, tipLamports, {
-    blockhash: bundleBlockhash,
-  });
-  const signed = [tipTx, ...unsignedTransactions].map((tx) => {
-    tx.sign([keypair]);
-    return tx;
-  });
-  return await sendBundleAndConfirm(signed, sdk);
+  return claimers;
 }
 
-function parseFeeClaimers(raw?: string): FeeClaimerInput[] {
-  if (!raw) {
-    return [];
+function rawAmount(value: string | number, flag: string): string {
+  if (!/^\d+$/.test(String(value)) || !Number.isSafeInteger(Number(value))) {
+    throw new Error(`--${flag} must be a non-negative safe integer.`);
   }
-  const parsed = JSON.parse(raw) as FeeClaimerInput[];
-  if (!Array.isArray(parsed)) {
-    throw new Error("--fee-claimers must be a JSON array.");
-  }
-  return parsed;
+  return String(Number(value));
+}
+
+async function imageFile(path: string): Promise<File> {
+  const types: Record<string, string> = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+  };
+  const type = types[extname(path).toLowerCase()];
+  if (!type) throw new Error("Use a PNG, JPEG, GIF or WebP image.");
+  return new File([await readFile(path)], basename(path), { type });
 }
 
 function formatClaimerLabel(claimer: FeeClaimerInput): string {
@@ -118,7 +126,7 @@ function printClaimerSummary(claimers: FeeClaimerInput[]): void {
   console.log(chalk.dim(`  Creator keeps: ${((TOTAL_BPS - usedBps) / 100).toFixed(2)}%\n`));
 }
 
-async function buildFeeClaimersInteractive(): Promise<FeeClaimerInput[]> {
+async function buildFeeClaimersInteractive(platforms: Platform[], maxClaimers: number): Promise<FeeClaimerInput[]> {
   const shareFees = await confirm({ message: "Share fees with others?", default: false });
   if (!shareFees) {
     return [];
@@ -127,9 +135,9 @@ async function buildFeeClaimersInteractive(): Promise<FeeClaimerInput[]> {
   const claimers: FeeClaimerInput[] = [];
   let usedBps = 0;
 
-  while (claimers.length < MAX_CLAIMERS && usedBps < TOTAL_BPS) {
+  while (claimers.length < maxClaimers && usedBps < TOTAL_BPS) {
     const remaining = TOTAL_BPS - usedBps;
-    console.log(chalk.dim(`\n  Adding fee claimer ${claimers.length + 1}/${MAX_CLAIMERS} (${remaining} BPS remaining)`));
+    console.log(chalk.dim(`\n  Adding fee claimer ${claimers.length + 1}/${maxClaimers} (${remaining} BPS remaining)`));
 
     const type = await select({
       message: "Claimer type:",
@@ -144,7 +152,7 @@ async function buildFeeClaimersInteractive(): Promise<FeeClaimerInput[]> {
     if (type === "social") {
       const provider = await select({
         message: "Platform:",
-        choices: SOCIAL_PROVIDERS.map((p) => ({ name: p, value: p })),
+        choices: platforms.map((p) => ({ name: p, value: p })),
       });
       const username = await input({ message: "Username:" });
       if (!username.trim()) {
@@ -166,7 +174,7 @@ async function buildFeeClaimersInteractive(): Promise<FeeClaimerInput[]> {
     usedBps += claimer.bps;
     printClaimerSummary(claimers);
 
-    if (claimers.length >= MAX_CLAIMERS || usedBps >= TOTAL_BPS) {
+    if (claimers.length >= maxClaimers || usedBps >= TOTAL_BPS) {
       break;
     }
 
@@ -197,152 +205,195 @@ export function registerLaunchCommands(program: Command): void {
   const launch = program.command("launch").description("Token launch flows");
 
   launch
+    .command("options")
+    .description("List enabled protocols, quotes, modes and fee recipients")
+    .action(
+      wrapAction(async () => {
+        const { sdk } = await getSdkContext();
+        console.log(JSON.stringify(await sdk.tokenLaunch.getLaunchOptions(), null, 2));
+      }),
+    );
+
+  launch
     .command("create")
     .description("Create and launch a token")
+    .option("--protocol <meteora|raydium>", "Launch protocol", "meteora")
+    .option("--mode <id>", "Meteora mode ID from launch options")
+    .option("--quote-mint <address>", "Meteora quote mint (default SOL)")
+    .option("--token-mint <address>", "Resume a reserved launch with the same inputs")
     .option("--name <name>", "Token name")
     .option("--symbol <symbol>", "Token symbol")
     .option("--description <description>", "Token description")
     .option("--image-url <url>", "Image URL")
+    .option("--metadata-uri <url>", "Existing metadata URI instead of an image")
     .option("--image <path>", "Image file path")
     .option("--twitter <url>", "Twitter URL")
     .option("--website <url>", "Website URL")
     .option("--telegram <url>", "Telegram URL")
-    .option("--initial-buy <lamports>", "Initial buy amount in lamports", Number)
-    .option("--fee-claimers <json>", "JSON array of fee claimers")
+    .option("--initial-buy <amount>", "Raw quote units (lamports for SOL)")
+    .option("--manager <address>", "Fee share manager")
+    .option("--tip-wallet <address>", "Tip recipient")
+    .option("--tip-lamports <amount>", "Tip in lamports")
+    .option("--fee-claimers <json>", "JSON fee splits in bps (launcher receives the remainder)")
     .option("--partner <pubkey>", "Partner wallet")
-    .option("--partner-config <pubkey>", "Partner config PDA")
+    .option("--partner-ref-code <code>", "Partner referral code or @username")
+    .option("--partner-config <pubkey>", "Check an existing partner PDA against --partner")
     .option("--skip-confirm", "Skip final confirmation")
     .action(
       wrapAction(async (command, options: LaunchCreateOptions) => {
-        const { sdk, connection } = await getSdkContext();
-        const { keypair, commitment } = await getLocalSigner();
+        const [major, minor] = process.versions.node.split(".").map(Number);
+        if (major < 22 || (major === 22 && minor < 13) || (major === 23 && minor < 5)) {
+          throw new Error("Use Node.js 22.13+ on the 22.x line or 23.5 and newer.");
+        }
+        const { sdk } = await getSdkContext();
+        const { keypair } = await getLocalSigner();
+        const wallet = keypair.publicKey;
+        const available = await sdk.tokenLaunch.getLaunchOptions();
+        const protocol = available.launchProtocols.find((p) => p.launchProtocol === options.protocol);
+        if (!protocol?.enabled || available.transactionFormat !== "v1") {
+          throw new Error("Launch protocol unavailable. Check bags launch options.");
+        }
+        if (protocol.launchProtocol === "raydium" && (options.mode || options.quoteMint)) {
+          throw new Error("--mode and --quote-mint are Meteora only.");
+        }
+        const quoteMint = options.quoteMint ? new PublicKey(options.quoteMint) : WRAPPED_SOL_MINT;
+        const quote = protocol.quoteTokens.find((q) => q.mint === quoteMint.toBase58());
+        const mode =
+          protocol.launchProtocol === "meteora"
+            ? (options.mode ?? protocol.modes.find((m) => m.default)?.id)
+            : undefined;
+        if (!quote || (protocol.launchProtocol === "meteora" && (!mode || !quote.modes.includes(mode)))) {
+          throw new Error("Choose a supported quote and --mode from bags launch options.");
+        }
+        const partner = options.partner ? new PublicKey(options.partner) : undefined;
+        if (partner && options.partnerRefCode) throw new Error("Choose --partner or --partner-ref-code.");
+        if (
+          options.partnerConfig &&
+          (!partner || !deriveBagsFeeShareV2PartnerConfigPda(partner).equals(new PublicKey(options.partnerConfig)))
+        ) {
+          throw new Error("--partner-config must match --partner.");
+        }
+        if (!!options.tipWallet !== (options.tipLamports !== undefined)) {
+          throw new Error("Supply --tip-wallet and --tip-lamports together.");
+        }
 
+        const interactive = process.stdin.isTTY && options.skipConfirm !== true;
+        if (
+          !interactive &&
+          (!options.name ||
+            !options.symbol ||
+            (!options.description && !options.metadataUri) ||
+            !(options.image || options.imageUrl || options.metadataUri))
+        ) {
+          throw new Error(
+            "Provide --name, --symbol and either --metadata-uri or --description with --image or --image-url.",
+          );
+        }
         const name = await flagOrPrompt(options.name, "Token name:");
-        const symbol = await flagOrPrompt(options.symbol, "Token symbol:");
-        const description = await flagOrPrompt(options.description, "Token description:");
-
-        const imageChoice = await promptOneOf(
-          { imageUrl: options.imageUrl, image: options.image },
-          { imageUrl: "Image URL", image: "Image file path" },
-          { imageUrl: "Image URL:", image: "Image file path:" },
+        const symbol = (await flagOrPrompt(options.symbol, "Token symbol:")).toUpperCase().replace(/^\$/, "");
+        const source = await promptOneOf(
+          { imageUrl: options.imageUrl, image: options.image, metadataUri: options.metadataUri },
+          { imageUrl: "Image URL", image: "Image file path", metadataUri: "Metadata URI" },
+          { imageUrl: "Image URL:", image: "Image file path:", metadataUri: "Metadata URI:" },
         );
-        const imageUrl = imageChoice.key === "imageUrl" ? imageChoice.value : undefined;
-        const image = imageChoice.key === "image" ? imageChoice.value : undefined;
+        const description =
+          source.key === "metadataUri"
+            ? options.description
+            : await flagOrPrompt(options.description, "Token description:");
+        const isSol = quoteMint.equals(WRAPPED_SOL_MINT);
+        const buy =
+          options.initialBuy ??
+          (interactive
+            ? await input({ message: "Initial buy (raw quote units):", default: isSol ? "10000000" : "0" })
+            : "0");
+        const recipients =
+          options.feeClaimers ??
+          (interactive
+            ? await buildFeeClaimersInteractive(available.feeClaimerPlatforms, protocol.maxFeeClaimers)
+            : []);
+        const feeClaimers = parseFeeClaimers(recipients, wallet);
+        if (feeClaimers.length > protocol.maxFeeClaimers)
+          throw new Error("Too many fee claimers including the creator.");
 
-        const initialBuy = await flagOrPromptNumber(options.initialBuy, "Initial buy (lamports):", 10_000_000);
-        const twitter = await optionalFlagOrPrompt(options.twitter, "Twitter URL (optional):");
-        const website = await optionalFlagOrPrompt(options.website, "Website URL (optional):");
-        const telegram = await optionalFlagOrPrompt(options.telegram, "Telegram URL (optional):");
-
-        const feeClaimersInput = options.feeClaimers
-          ? parseFeeClaimers(options.feeClaimers)
-          : await buildFeeClaimersInteractive();
-
-        if (!options.skipConfirm) {
-          let summary = `Launch ${name} (${symbol}) with initial buy ${initialBuy} lamports from ${keypair.publicKey.toBase58()}`;
-          if (feeClaimersInput.length > 0) {
-            const allocBps = feeClaimersInput.reduce((s, c) => s + c.bps, 0);
-            const lines = feeClaimersInput.map((c) => {
-              const label = formatClaimerLabel(c);
-              return `  ${label} ${(c.bps / 100).toFixed(2)}%`;
-            });
-            lines.push(`  creator: ${((TOTAL_BPS - allocBps) / 100).toFixed(2)}%`);
-            summary += `\n\nFee split:\n${lines.join("\n")}`;
-          } else {
-            summary += "\n\nFee split: 100% to creator";
-          }
-          const ok = await promptConfirm(`${summary}\n\nProceed?`);
-          if (!ok) {
-            return;
+        const payouts: Platform[] = available.payoutPlatforms;
+        const socials: Platform[] = available.feeClaimerPlatforms;
+        for (const claimer of feeClaimers) {
+          if ("wallet" in claimer || socials.includes(claimer.platform)) continue;
+          if (!payouts.includes(claimer.platform)) throw new Error(`Unknown platform: ${claimer.platform}`);
+          if (!protocol.payout || !isSol || feeClaimers.length !== 1) {
+            throw new Error("Cash payouts require a single 10000 bps recipient on Meteora with SOL.");
           }
         }
 
-        const metadata = await (sdk as any).tokenLaunch.createTokenInfoAndMetadata({
-          imageUrl,
-          imagePath: image,
-          name,
-          symbol: symbol.toUpperCase().replace("$", ""),
-          description,
-          twitter,
-          website,
-          telegram,
-        });
-
-        const tokenMint = new PublicKey(metadata.tokenMint);
-        const feeClaimers: Array<{ user: PublicKey; userBps: number }> = [];
-
-        if (feeClaimersInput.length > 0) {
-          const allocatedBps = feeClaimersInput.reduce((sum, c) => sum + c.bps, 0);
-          const creatorBps = TOTAL_BPS - allocatedBps;
-          if (creatorBps < 0) {
-            throw new Error("Total fee claimer BPS exceeds 10000.");
-          }
-          if (creatorBps > 0) {
-            feeClaimers.push({ user: keypair.publicKey, userBps: creatorBps });
-          }
-          for (const claimer of feeClaimersInput) {
-            if (claimer.wallet) {
-              feeClaimers.push({ user: new PublicKey(claimer.wallet), userBps: claimer.bps });
-            } else if (claimer.username && claimer.provider) {
-              const user = await (sdk as any).state.getLaunchWalletV2(claimer.username, claimer.provider);
-              feeClaimers.push({ user: user.wallet, userBps: claimer.bps });
-            } else {
-              throw new Error("Each fee claimer must have either wallet or provider+username.");
-            }
-          }
-        } else {
-          feeClaimers.push({ user: keypair.publicKey, userBps: TOTAL_BPS });
-        }
-
-        let additionalLookupTables: PublicKey[] | undefined;
-        if (feeClaimers.length > BAGS_FEE_SHARE_V2_MAX_CLAIMERS_NON_LUT) {
-          const lutResult = await (sdk as any).config.getConfigCreationLookupTableTransactions({
-            payer: keypair.publicKey,
-            baseMint: tokenMint,
-            feeClaimers,
-          });
-          await signAndSend(connection, commitment, lutResult.creationTransaction, keypair);
-          await waitForSlotsToPass(connection, commitment, 1);
-          for (const tx of lutResult.extendTransactions) {
-            await signAndSend(connection, commitment, tx, keypair);
-          }
-          additionalLookupTables = lutResult.lutAddresses;
-        }
-
-        const configResult = await (sdk as any).config.createBagsFeeShareConfig({
-          payer: keypair.publicKey,
-          baseMint: tokenMint,
+        const params: LaunchParams = {
+          launchProtocol: protocol.launchProtocol,
+          wallet,
+          mode,
           feeClaimers,
-          partner: options.partner ? new PublicKey(options.partner) : undefined,
-          partnerConfig: options.partnerConfig ? new PublicKey(options.partnerConfig) : undefined,
-          additionalLookupTables,
-        });
+          quoteMint: options.quoteMint ? quoteMint : undefined,
+          initialBuyAmount: rawAmount(buy, "initial-buy"),
+          tokenMint: options.tokenMint ? new PublicKey(options.tokenMint) : undefined,
+          manager: options.manager ? new PublicKey(options.manager) : undefined,
+          partner: partner
+            ? { wallet: partner }
+            : options.partnerRefCode
+              ? { refCode: options.partnerRefCode }
+              : undefined,
+          tip: options.tipWallet
+            ? {
+                wallet: new PublicKey(options.tipWallet),
+                lamports: Number(rawAmount(options.tipLamports!, "tip-lamports")),
+              }
+            : undefined,
+          image: source.key === "image" ? await imageFile(source.value) : undefined,
+          token: {
+            name,
+            symbol,
+            description,
+            imageUrl: source.key === "imageUrl" ? source.value : undefined,
+            metadataUri: source.key === "metadataUri" ? source.value : undefined,
+            twitter: interactive
+              ? await optionalFlagOrPrompt(options.twitter, "Twitter URL (optional):")
+              : options.twitter,
+            website: interactive
+              ? await optionalFlagOrPrompt(options.website, "Website URL (optional):")
+              : options.website,
+            telegram: interactive
+              ? await optionalFlagOrPrompt(options.telegram, "Telegram URL (optional):")
+              : options.telegram,
+          },
+        };
 
-        if (Array.isArray(configResult.bundles)) {
-          for (const bundle of configResult.bundles) {
-            await sendBundleWithTip(sdk, connection, keypair, bundle);
-          }
-        }
-        if (Array.isArray(configResult.transactions)) {
-          for (const tx of configResult.transactions) {
-            await signAndSend(connection, commitment, tx, keypair);
-          }
+        if (options.skipConfirm !== true) {
+          const summary = JSON.stringify({ ...params, image: options.image }, null, 2);
+          if (
+            !(await promptConfirm(
+              `Launch ${name} (${symbol})? Review the request (amounts in raw units):\n${summary}\nProceed?`,
+            ))
+          )
+            return;
         }
 
-        const launchTx = await (sdk as any).tokenLaunch.createLaunchTransaction({
-          metadataUrl: metadata.tokenMetadata,
-          tokenMint,
-          launchWallet: keypair.publicKey,
-          initialBuyLamports: initialBuy,
-          configKey: configResult.meteoraConfigKey,
-        });
-        const signature = await signAndSend(connection, commitment, launchTx, keypair);
-        await printData(command, {
-          tokenMint: metadata.tokenMint,
-          metadataUrl: metadata.tokenMetadata,
-          configKey: configResult.meteoraConfigKey?.toString?.() ?? configResult.meteoraConfigKey,
-          signature,
-        });
+        let mint = options.tokenMint;
+        try {
+          const plan = await sdk.tokenLaunch.launch(params);
+          if (mint && plan.launch.tokenMint !== mint) throw new Error("Resume mint mismatch.");
+          mint = plan.launch.tokenMint;
+          console.error(`Reserved mint: ${mint}`);
+          const signatures = await sdk.tokenLaunch.signAndSendLaunch(plan, keypair);
+          await printData(command, {
+            tokenMint: mint,
+            metadataUrl: plan.launch.metadataUri,
+            configKey: plan.feeShare.config,
+            signature: signatures.at(-1),
+            signatures,
+          });
+        } catch (error) {
+          if (error instanceof ApiError) mint ??= error.data?.tokenMint;
+          if (mint)
+            console.error(`Check the launch status before retrying with the same inputs and --token-mint ${mint}.`);
+          throw error;
+        }
       }),
     );
 
@@ -422,7 +473,7 @@ export function registerLaunchCommands(program: Command): void {
 
   launch
     .command("damm-v2-supported-quote-tokens")
-    .description("Get quote mints usable for DAMM v2 direct launches")
+    .description("Legacy DAMM v2 quotes (use launch options for new tokens)")
     .action(
       wrapAction(async (command) => {
         const { sdk } = await getSdkContext();
@@ -445,41 +496,12 @@ export function registerLaunchCommands(program: Command): void {
     );
 
   launch
-    .command("damm-v2-create-transaction")
-    .description("Build a DAMM v2 direct launch transaction bundle (does not sign or submit)")
-    .option("--token-mint <address>", "Mint from a previous 'launch create-token-info'")
-    .option("--quote-mint <address>", "Badged quote mint (see damm-v2-supported-quote-tokens)")
-    .option("--metadata-url <url>", "Metadata URI from a previous 'launch create-token-info'")
-    .option("--fee-claimer-wallet <address>", "Receives the 50% fee position NFT (defaults to the local wallet)")
-    .option("--initial-buy-quote-amount <n>", "Initial buy amount in quote mint base units", Number)
-    .option("--partner <address>", "Existing PartnerConfig wallet to attach")
-    .action(
-      wrapAction(async (command, options: DammV2CreateTransactionOptions) => {
-        const { sdk } = await getSdkContext();
-        const { keypair } = await getLocalSigner();
-
-        const tokenMint = new PublicKey(await flagOrPrompt(options.tokenMint, "Token mint:"));
-        const quoteMint = new PublicKey(await flagOrPrompt(options.quoteMint, "Quote mint:"));
-        const metadataUrl = await flagOrPrompt(options.metadataUrl, "Metadata URL:");
-        const feeClaimerWallet = await optionalFlagOrPrompt(
-          options.feeClaimerWallet,
-          "Fee claimer wallet (optional, defaults to local wallet):",
-        );
-        const partner = await optionalFlagOrPrompt(options.partner, "Partner wallet (optional):");
-
-        const result = await (sdk as any).tokenLaunch.createDammV2LaunchTransaction({
-          metadataUrl,
-          tokenMint,
-          wallet: keypair.publicKey,
-          quoteMint,
-          feeClaimerWallet: feeClaimerWallet ? new PublicKey(feeClaimerWallet) : undefined,
-          initialBuyQuoteAmount: options.initialBuyQuoteAmount,
-          partner: partner ? new PublicKey(partner) : undefined,
-        });
-
-        await printData(command, result);
-      }),
-    );
+    .command("damm-v2-create-transaction", { hidden: true })
+    .allowUnknownOption()
+    .allowExcessArguments()
+    .action(() => {
+      throw new Error("Direct DAMM v2 launches were retired. Use bags launch create --protocol meteora for a bonding curve.");
+    });
 
   launch
     .command("damm-v2-claim-vault")
