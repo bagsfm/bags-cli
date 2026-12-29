@@ -126,17 +126,27 @@ function printClaimerSummary(claimers: FeeClaimerInput[]): void {
   console.log(chalk.dim(`  Creator keeps: ${((TOTAL_BPS - usedBps) / 100).toFixed(2)}%\n`));
 }
 
-async function buildFeeClaimersInteractive(platforms: Platform[], maxClaimers: number): Promise<FeeClaimerInput[]> {
-  const shareFees = await confirm({ message: "Share fees with others?", default: false });
-  if (!shareFees) {
-    return [];
-  }
-
+async function buildFeeClaimersInteractive(
+  platforms: Platform[],
+  maxClaimers: number,
+  launcher: string,
+): Promise<FeeClaimerInput[]> {
   const claimers: FeeClaimerInput[] = [];
   let usedBps = 0;
 
   while (claimers.length < maxClaimers && usedBps < TOTAL_BPS) {
     const remaining = TOTAL_BPS - usedBps;
+    const assignRemainder = claimers.length + 1 === maxClaimers && !claimers.some((c) => c.wallet === launcher);
+    const add = await confirm({
+      message: assignRemainder
+        ? `One slot left. Give all remaining ${remaining} bps to another claimer? Choose No to keep them for the creator.`
+        : claimers.length
+          ? "Add another fee claimer?"
+          : "Share fees with others?",
+      default: claimers.length > 0 && !assignRemainder,
+    });
+    if (!add) break;
+
     console.log(chalk.dim(`\n  Adding fee claimer ${claimers.length + 1}/${maxClaimers} (${remaining} BPS remaining)`));
 
     const type = await select({
@@ -147,7 +157,7 @@ async function buildFeeClaimersInteractive(platforms: Platform[], maxClaimers: n
       ],
     });
 
-    let claimer: FeeClaimerInput;
+    let claimer: Omit<FeeClaimerInput, "bps">;
 
     if (type === "social") {
       const provider = await select({
@@ -158,30 +168,19 @@ async function buildFeeClaimersInteractive(platforms: Platform[], maxClaimers: n
       if (!username.trim()) {
         throw new Error("Username is required.");
       }
-      const bps = await inputBps(remaining);
-      claimer = { provider, username: username.trim(), bps };
+      claimer = { provider, username: username.trim() };
     } else {
       const wallet = await input({ message: "Wallet address:" });
       if (!wallet.trim()) {
         throw new Error("Wallet address is required.");
       }
-      new PublicKey(wallet.trim());
-      const bps = await inputBps(remaining);
-      claimer = { wallet: wallet.trim(), bps };
+      claimer = { wallet: new PublicKey(wallet.trim()).toBase58() };
     }
 
-    claimers.push(claimer);
-    usedBps += claimer.bps;
+    const bps = assignRemainder ? remaining : await inputBps(remaining);
+    claimers.push({ ...claimer, bps });
+    usedBps += bps;
     printClaimerSummary(claimers);
-
-    if (claimers.length >= maxClaimers || usedBps >= TOTAL_BPS) {
-      break;
-    }
-
-    const more = await confirm({ message: "Add another fee claimer?", default: true });
-    if (!more) {
-      break;
-    }
   }
 
   return claimers;
@@ -309,7 +308,7 @@ export function registerLaunchCommands(program: Command): void {
         const recipients =
           options.feeClaimers ??
           (interactive
-            ? await buildFeeClaimersInteractive(available.feeClaimerPlatforms, protocol.maxFeeClaimers)
+            ? await buildFeeClaimersInteractive(available.feeClaimerPlatforms, protocol.maxFeeClaimers, wallet.toBase58())
             : []);
         const feeClaimers = parseFeeClaimers(recipients, wallet);
         if (feeClaimers.length > protocol.maxFeeClaimers)

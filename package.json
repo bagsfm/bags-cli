@@ -42,7 +42,7 @@
     "url": "https://github.com/bagsfm/bags-cli/issues"
   },
   "dependencies": {
-    "@bagsfm/bags-sdk": "git+https://github.com/bagsfm/bags-sdk.git#7e380d7f1d784d86386a84454d72b7d7d160a12a",
+    "@bagsfm/bags-sdk": "git+https://github.com/bagsfm/bags-sdk.git#afcb287b5c25a08b92e6abc8dd219c07ba45b045",
     "@inquirer/prompts": "^8.4.1",
     "@solana/web3.js": "^1.98.4",
     "bs58": "^6.0.0",
