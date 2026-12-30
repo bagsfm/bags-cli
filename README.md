@@ -10,6 +10,8 @@ CLI for Bags authentication, trading, launches, fees, and configuration.
 
 ## Install
 
+Use Node.js 22.13+ on the 22.x line or 23.5 and newer.
+
 ```bash
 npm i -g @bagsfm/bags-cli
 ```
@@ -75,6 +77,23 @@ bags trade quote \
   --amount 1000000 \
   --slippage-mode auto
 ```
+
+## Launch a token
+
+Check available protocols and review the request before confirming.
+
+```bash
+bags launch options
+bags launch create --protocol raydium --name "My Token" --symbol COIN \
+  --description "My token" --image-url https://example.com/coin.png \
+  --initial-buy 10000000 --fee-claimers '[{"platform":"twitter","username":"creator","bps":5000}]'
+```
+
+Replace the image URL and handle. The launcher receives any unallocated basis points. Use `--partner` or `--partner-ref-code` for partner fees.
+
+Meteora is the default protocol. For a custom pair, pass `--quote-mint` and a supported `--mode` ID. The initial buy uses raw quote units, or lamports for SOL. With `--skip-confirm`, omitting it means no initial buy.
+
+If interrupted, check the mint before resuming. Repeat the same command with `--token-mint <reserved-mint>` to continue an unfinished launch.
 
 ## Configuration Files
 
